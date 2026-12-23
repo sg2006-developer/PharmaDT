@@ -247,6 +247,12 @@ class HashChainLedger(ProvenanceLedger):
             ).all()
             return [self._to_dict(r) for r in records]
 
+    def get_record(self, seq: int) -> dict[str, Any] | None:
+        """One record by sequence number, or ``None`` if there is none."""
+        with self._session() as session:
+            record = session.get(ProvenanceRecord, seq)
+            return self._to_dict(record) if record is not None else None
+
     def height(self) -> int:
         with self._session() as session:
             return int(session.scalar(select(func.count()).select_from(ProvenanceRecord)) or 0)

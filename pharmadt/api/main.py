@@ -149,13 +149,28 @@ async def agents_summary() -> dict[str, Any]:
 # ── Ledger ────────────────────────────────────────────────────────────
 
 
-@app.get("/ledger/verify", tags=["ledger"])
-async def verify_chain() -> dict[str, Any]:
-    """Walk every hash and signature. This drives the dashboard's badge."""
+def get_ledger():
+    """The ledger the read endpoints use. A dependency so tests can inject one
+    bound to a rolled-back transaction instead of the real, append-only table."""
     from pharmadt.ledger.chain import HashChainLedger
 
-    ledger = HashChainLedger()
-    result = ledger.verify_chain_detailed()
+    return HashChainLedger()
+
+
+@app.get("/ledger/verify", tags=["ledger"])
+async def verify_chain(
+    start: int | None = Query(None, ge=1, description="first seq to check"),
+    end: int | None = Query(None, ge=1, description="last seq to check"),
+    ledger=Depends(get_ledger),
+) -> dict[str, Any]:
+    """Walk every hash and signature. This drives the dashboard's badge.
+
+    ``start``/``end`` scope the walk to a seq range, so an auditor can re-check
+    only what was appended since their last visit.
+    """
+    if start is not None and end is not None and start > end:
+        raise HTTPException(status_code=422, detail="start must be <= end")
+    result = await asyncio.to_thread(ledger.verify_chain_detailed, start, end)
     return {
         "valid": result.valid,
         "records_checked": result.records_checked,
@@ -167,16 +182,60 @@ async def verify_chain() -> dict[str, Any]:
 
 
 @app.get("/ledger/provenance/{batch_id}", tags=["ledger"])
-async def provenance(batch_id: str) -> dict[str, Any]:
+async def provenance(batch_id: str, ledger=Depends(get_ledger)) -> dict[str, Any]:
     """A batch's full custody trail, manufacturer to patient."""
-    from pharmadt.ledger.chain import HashChainLedger
-
-    trace = HashChainLedger().get_provenance(batch_id)
+    trace = ledger.get_provenance(batch_id)
     if not trace:
         raise HTTPException(
             status_code=404, detail=f"No provenance recorded for {batch_id}."
         )
     return {"batch_id": batch_id, "records": len(trace), "trace": trace}
+
+
+@app.get("/ledger/proof/{seq}", tags=["ledger"])
+async def inclusion_proof(seq: int, ledger=Depends(get_ledger)) -> dict[str, Any]:
+    """Merkle inclusion proof for one record.
+
+    Returns the audit path (sibling hashes, each tagged left/right) and the
+    block root stored on the ledger, and re-checks the proof server-side. A
+    client holding only the root can repeat the check with
+    ``pharmadt.ledger.merkle.verify_inclusion`` in O(log n) hashes.
+    """
+    from pharmadt.ledger import merkle
+    from pharmadt.ledger.chain import LedgerError
+
+    try:
+        proof, root = ledger.inclusion_proof(seq)
+    except LedgerError as exc:
+        status = 404 if "no record" in str(exc) else 409
+        raise HTTPException(status_code=status, detail=str(exc)) from None
+    record_hash = ledger.get_record(seq)["record_hash"]
+    return {
+        "seq": seq,
+        "record_hash": record_hash,
+        "merkle_root": root,
+        "proof": [{"side": side, "hash": h} for side, h in proof],
+        "verified": merkle.verify_inclusion(record_hash, proof, root),
+    }
+
+
+class FingerprintCheck(BaseModel):
+    batch_id: str = Field(..., min_length=1, max_length=64)
+    fingerprint: str = Field(..., min_length=64, max_length=64, pattern="^[0-9a-f]{64}$")
+
+
+@app.post("/ledger/fingerprint", tags=["ledger"])
+async def check_fingerprint(
+    body: FingerprintCheck, ledger=Depends(get_ledger)
+) -> dict[str, Any]:
+    """Anti-counterfeit check: does the fingerprint printed on a pack match the
+    one recomputed from the registered batch? An unknown batch id fails too."""
+    authentic = ledger.verify_batch_fingerprint(body.batch_id, body.fingerprint)
+    return {
+        "batch_id": body.batch_id,
+        "authentic": authentic,
+        "verdict": "authentic" if authentic else "suspected counterfeit",
+    }
 
 
 @app.post("/ledger/tamper-demo", tags=["ledger"])
@@ -456,4 +515,25 @@ async def dashboard() -> HTMLResponse:
 
 @app.get("/health", tags=["ops"], include_in_schema=False)
 async def health() -> dict[str, str]:
+    """Liveness: the process is up. Deliberately does not touch the database."""
     return {"status": "ok"}
+
+
+@app.get("/ready", tags=["ops"])
+async def ready() -> dict[str, Any]:
+    """Readiness: the database answers and the schema is migrated."""
+    from sqlalchemy import text
+
+    from pharmadt.core.db import engine
+
+    def probe() -> int:
+        with engine.connect() as conn:
+            return conn.execute(text("SELECT count(*) FROM provenance_records")).scalar_one()
+
+    try:
+        height = await asyncio.to_thread(probe)
+    except Exception as exc:  # any driver error means "not ready"
+        raise HTTPException(
+            status_code=503, detail=f"database unavailable: {type(exc).__name__}"
+        ) from None
+    return {"status": "ready", "ledger_height": height}
