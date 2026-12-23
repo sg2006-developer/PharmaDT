@@ -45,6 +45,10 @@ class UnauthorisedSigner(Exception):
     """Raised when a node without a registered public key tries to sign."""
 
 
+class KeyMismatch(UnauthorisedSigner):
+    """The private key on disk is not the one whose public half is registered."""
+
+
 class NodeKeyring:
     """Loads signing keys and answers "is this node allowed to write?".
 
@@ -109,7 +113,24 @@ class NodeKeyring:
                     f"no private key for {node_id} at {path}. Run "
                     "`python -m pharmadt.ledger.keyring` to issue one."
                 )
-            self._private[node_id] = crypto.private_key_from_pem(path.read_bytes())
+            key = crypto.private_key_from_pem(path.read_bytes())
+            # A key file that does not belong to the registered public key would
+            # sign records that can never verify. That happens when two
+            # databases share one keys directory, or a volume is recreated
+            # without the keys. Refuse at load time rather than corrupt the chain.
+            registered = self.registry().get(node_id)
+            if registered is not None and not crypto.verify(
+                crypto.public_key_from_pem(registered),
+                "0" * 64,
+                crypto.sign(key, "0" * 64),
+            ):
+                raise KeyMismatch(
+                    f"{path} does not match {node_id}'s registered public key. "
+                    "Restore the original key file, or re-key the network with "
+                    "`python -m pharmadt.ledger.keyring --rotate` (records signed "
+                    "with the old key will then fail verification)."
+                )
+            self._private[node_id] = key
         return self._private[node_id]
 
     # ── Signing ───────────────────────────────────────────────────────

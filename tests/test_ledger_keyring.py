@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from pharmadt.core.models import Node
 from pharmadt.ledger import crypto
 from pharmadt.ledger.keyring import (
+    KeyMismatch,
     NodeKeyring,
     UnauthorisedSigner,
     generate_node_keypair,
@@ -180,3 +181,17 @@ def test_refresh_picks_up_a_newly_issued_key(
     )
     isolated_keyring.refresh()
     assert REAL_NODE in isolated_keyring.registry()
+
+
+def test_a_key_file_that_does_not_match_the_registry_is_refused(
+    tmp_path: Path, scoped_factory
+) -> None:
+    """Two databases sharing one keys directory used to sign records that could
+    never verify. The mismatch is now caught when the key is loaded."""
+    issue_keys(keys_dir=tmp_path, rotate=True, session_factory=scoped_factory)
+    stray, _ = generate_node_keypair()
+    (tmp_path / f"{REAL_NODE}.pem").write_bytes(crypto.private_key_to_pem(stray))
+
+    keyring = NodeKeyring(keys_dir=tmp_path, session_factory=scoped_factory)
+    with pytest.raises(KeyMismatch, match="does not match"):
+        keyring.sign(REAL_NODE, "b" * 64)
