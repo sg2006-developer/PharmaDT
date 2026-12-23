@@ -20,6 +20,7 @@ import json
 
 from sqlalchemy import func, select, text
 
+from pharmadt.config import settings
 from pharmadt.core.db import session_scope
 from pharmadt.core.models import Batch, ProvenanceRecord
 from pharmadt.ledger.chain import HashChainLedger
@@ -135,6 +136,35 @@ def _set_payload(seq: int, payload: dict) -> None:
             )
 
 
+def _middle_seq() -> int | None:
+    """The seq of the record halfway down the chain.
+
+    Not ``height // 2``: sequences have gaps (rolled-back inserts burn values),
+    so the chain rarely starts at 1 and ``height // 2`` may not exist at all.
+    """
+    with session_scope() as session:
+        count = session.scalar(select(func.count()).select_from(ProvenanceRecord)) or 0
+        if count == 0:
+            return None
+        return session.scalar(
+            select(ProvenanceRecord.seq)
+            .order_by(ProvenanceRecord.seq)
+            .offset(count // 2)
+            .limit(1)
+        )
+
+
+def _first_anchored_seq() -> int | None:
+    """A record whose Merkle block has closed, so it has a proof to show."""
+    with session_scope() as session:
+        return session.scalar(
+            select(ProvenanceRecord.seq)
+            .where(ProvenanceRecord.merkle_root.isnot(None))
+            .order_by(ProvenanceRecord.seq)
+            .limit(1)
+        )
+
+
 def tamper_and_restore(seq: int | None = None) -> dict:
     """Edit one record, prove the chain catches it, then put it back.
 
@@ -152,7 +182,7 @@ def tamper_and_restore(seq: int | None = None) -> dict:
     # Mid-chain, not the tip. Editing the newest record proves only that the
     # last hash was recomputed; editing a middle one proves every link after it
     # was checked as well.
-    target = seq if seq is not None else max(1, height // 2)
+    target = seq if seq is not None else _middle_seq()
 
     with session_scope() as session:
         original = session.scalar(
@@ -272,8 +302,13 @@ def main() -> None:
     _verify(ledger, "verify_chain")
 
     _show_trace(ledger)
-    _show_inclusion_proof(ledger, seq=min(5, height))
-    _tamper(ledger, seq=args.seq if args.seq is not None else max(1, height // 2))
+    proof_seq = _first_anchored_seq()
+    if proof_seq is None:
+        _heading(4, "Merkle inclusion proof")
+        print(f"  No block has closed yet (one closes every {settings.merkle_interval} records).")
+    else:
+        _show_inclusion_proof(ledger, seq=proof_seq)
+    _tamper(ledger, seq=args.seq if args.seq is not None else _middle_seq())
     _counterfeit_check(ledger)
     print()
 

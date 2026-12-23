@@ -214,7 +214,7 @@ async def inclusion_proof(seq: int, ledger=Depends(get_ledger)) -> dict[str, Any
         "seq": seq,
         "record_hash": record_hash,
         "merkle_root": root,
-        "proof": [{"side": side, "hash": h} for side, h in proof],
+        "proof": [{"hash": h, "side": side} for h, side in proof],
         "verified": merkle.verify_inclusion(record_hash, proof, root),
     }
 

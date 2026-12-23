@@ -110,8 +110,9 @@ def test_a_closed_block_returns_a_proof_a_client_can_recheck(
     assert response.status_code == 200
     body = response.json()
     assert body["verified"] is True
+    assert {step["side"] for step in body["proof"]} <= {"L", "R"}
     # Independently re-run the check from the JSON alone, as an auditor would.
-    proof = [(step["side"], step["hash"]) for step in body["proof"]]
+    proof = [(step["hash"], step["side"]) for step in body["proof"]]
     assert merkle.verify_inclusion(body["record_hash"], proof, body["merkle_root"])
     # A different record hash must not verify against the same path.
     assert not merkle.verify_inclusion("0" * 64, proof, body["merkle_root"])
