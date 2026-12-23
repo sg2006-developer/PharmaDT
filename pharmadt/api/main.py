@@ -219,6 +219,35 @@ async def inclusion_proof(seq: int, ledger=Depends(get_ledger)) -> dict[str, Any
     }
 
 
+@app.get("/ledger/batch/{batch_id}", tags=["ledger"])
+async def registered_batch(batch_id: str) -> dict[str, Any]:
+    """A batch as registered at manufacture, including the fingerprint that would
+    be printed on its packs. Public by design: the fingerprint is not a secret,
+    it is a commitment that anyone can recompute and compare."""
+    from pharmadt.core.db import session_scope
+    from pharmadt.core.models import Batch
+
+    def load() -> dict[str, Any] | None:
+        with session_scope() as s:
+            b = s.get(Batch, batch_id)
+            if b is None:
+                return None
+            return {
+                "batch_id": b.batch_id,
+                "drug_id": b.drug_id,
+                "manufacturer_id": b.manufacturer_id,
+                "mfg_date": b.mfg_date.isoformat(),
+                "expiry_date": b.expiry_date.isoformat(),
+                "quantity": b.quantity,
+                "fingerprint": b.batch_fingerprint,
+            }
+
+    batch = await asyncio.to_thread(load)
+    if batch is None:
+        raise HTTPException(status_code=404, detail=f"No batch registered as {batch_id}.")
+    return batch
+
+
 class FingerprintCheck(BaseModel):
     batch_id: str = Field(..., min_length=1, max_length=64)
     fingerprint: str = Field(..., min_length=64, max_length=64, pattern="^[0-9a-f]{64}$")

@@ -179,6 +179,12 @@ def test_a_malformed_fingerprint_is_rejected(client) -> None:
     assert response.status_code == 422
 
 
+def test_a_registered_batch_exposes_its_fingerprint(client, db_session) -> None:
+    body = client.get("/ledger/batch/BATCH-0001").json()
+    assert body["fingerprint"] == _real_fingerprint(db_session, "BATCH-0001")
+    assert client.get("/ledger/batch/NOPE").status_code == 404
+
+
 # ── /ready ────────────────────────────────────────────────────────────
 
 
