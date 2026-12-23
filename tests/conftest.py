@@ -10,7 +10,7 @@ into unrelated failures.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date
 
 import pytest
@@ -18,6 +18,21 @@ from sqlalchemy.orm import Session
 
 from pharmadt.core.db import engine
 from pharmadt.core.models import Batch, Drug, Node, NodeType, compute_batch_fingerprint
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _node_signing_keys() -> None:
+    """Make the suite runnable straight after `make seed`.
+
+    Ledger tests sign records, which needs every node's keypair. Issuing them is
+    idempotent (nodes that already hold a key are skipped), so this is the same
+    as running `make keys` first, and it keeps a fresh CI database green.
+    """
+    from pharmadt.ledger.keyring import issue_keys
+
+    # No database: the DB-backed tests will report that themselves.
+    with suppress(Exception):
+        issue_keys()
 
 
 @pytest.fixture
