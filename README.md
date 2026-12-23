@@ -49,7 +49,7 @@ PharmaDT handles both in one simulated network: **12 nodes** (1 manufacturer, 2 
 - **Crisis scenarios.** Pandemic surge, factory shutdown, route disruption and cold-chain failure, defined in YAML (`data/scenarios/`).
 - **Federated learning.** Flower plus Opacus: a federated demand model across simulated clients, with IID, non-IID and differential-privacy arms.
 - **Dashboard.** One self-contained HTML page with no build step. It has an admin portal (overview, orders, simulation, agents, ledger, results, guide) and a customer portal (place and track orders).
-- **Deployable.** Multi-stage Docker image, a compose stack that bootstraps itself, `/health` and `/ready` probes, and GitHub Actions CI.
+- **Deployable.** Multi-stage Docker image, a compose stack that bootstraps itself, `/health` and `/ready` probes, and a GitHub Actions CI workflow.
 
 ## Tech stack
 
@@ -323,7 +323,7 @@ make lint          # ruff
 
 Every database test runs inside a transaction that is rolled back, so the suite can share the database the simulation uses without leaving rows behind. Ledger API tests inject a rolled-back ledger through FastAPI's dependency override, so they exercise real Postgres triggers and real signatures over HTTP. The 15 skipped tests need the external datasets (`make data`).
 
-CI (`.github/workflows/ci.yml`) runs three jobs: ruff; pytest against a Postgres service container followed by an end-to-end anchor → verify → tamper-demo; and a `docker compose up --wait` smoke test.
+CI (`ci/github-actions-ci.yml`; move it to `.github/workflows/ci.yml` to enable it, see the note at the top of the file) runs three jobs: ruff; pytest against a Postgres service container followed by an end-to-end anchor → verify → tamper-demo; and a `docker compose up --wait` smoke test.
 
 ## API reference
 
@@ -390,6 +390,7 @@ PharmaDT/
 ├── experiments/       # committed result files the README cites
 ├── tests/             # 600+ pytest tests
 ├── docker/entrypoint.sh
+├── ci/github-actions-ci.yml   # CI workflow (move to .github/workflows/ to enable)
 ├── scripts/screenshots.py
 ├── docs/              # INTERVIEW_NOTES, ENGINEERING_NOTES, viva script, screenshots
 ├── Dockerfile · docker-compose.yml · Makefile
