@@ -1,712 +1,426 @@
 # PharmaDT
 
-An agentic AI framework integrating digital twin simulation, cryptographic
-provenance, and federated learning for resilient drug supply chains.
+**A digital twin of a pharmaceutical supply chain. Five autonomous agents keep it stocked, and a signed, hash-chained ledger records every custody handoff so tampering and counterfeits can be detected.**
 
-**Team:** S Sanjana (1BM23AI159) · Sandeep N (1BM23AI169) · Sai Shreekar G (1BM23AI164)
-**Guide:** Dr. Monika Puttaramaiah, Dept. of Machine Learning, BMSCE
+[![CI](https://github.com/sg2006-developer/PharmaDT/actions/workflows/ci.yml/badge.svg)](https://github.com/sg2006-developer/PharmaDT/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+![FastAPI](https://img.shields.io/badge/API-FastAPI-009688)
+![PostgreSQL 15](https://img.shields.io/badge/db-PostgreSQL%2015-336791)
+![Docker](https://img.shields.io/badge/deploy-Docker%20Compose-2496ED)
+![Tests](https://img.shields.io/badge/tests-604%20passing-brightgreen)
+
+A three-person college project (BMSCE, Dept. of Machine Learning) by S Sanjana, Sandeep N and Sai Shreekar G.
+See [docs/INTERVIEW_NOTES.md](docs/INTERVIEW_NOTES.md) for who built what.
+
+![Ledger page: chain verification, tamper demo, Merkle proof and counterfeit check](docs/screenshots/05-ledger-verification.png)
+
+| | |
+|---|---|
+| ![Simulation](docs/screenshots/03-simulation-run.png) | ![Agents](docs/screenshots/04-agents.png) |
+| ![Overview](docs/screenshots/02-admin-overview.png) | ![Customer portal](docs/screenshots/07-customer-portal.png) |
 
 ---
 
-## Quickstart
+## Contents
 
-```bash
-# 1. Environment
-python -m venv .venv
-.venv\Scripts\activate          # Windows
-source .venv/bin/activate       # macOS / Linux
-make install
+- [The problem](#the-problem) · [Features](#features) · [Tech stack](#tech-stack)
+- [Architecture](#architecture) · [The five agents](#the-five-agents) · [The ledger](#the-provenance-ledger)
+- [Getting started](#getting-started) · [Docker](#run-with-docker) · [Tests](#tests)
+- [API reference](#api-reference) · [Results](#results) · [Project structure](#project-structure)
+- [Deployment](#deployment) · [Limitations](#limitations) · [Future work](#future-work)
+- Deep dive: [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) (the team's stage-by-stage write-up)
 
-# 2. Database
-cp .env.example .env
-make db-up                      # Postgres 15, waits until healthy
-make migrate                    # create the schema
-make seed                       # 12 nodes, 5 drugs, 20 batches
+## The problem
 
-# 3. Verify this machine is ready
-make doctor                     # 16 checks, each failure names its fix
-make test
-make sim                        # 365 simulated days, prints baseline KPIs
+Two problems that are usually handled separately:
 
-# 4. Datasets (needs KAGGLE_API_TOKEN in .env)
-make data                       # download + preprocess into data/processed/
-make eda                        # re-execute the EDA notebook
+1. **Medicines run out, or expire on a shelf where nobody needs them.** That is a forecasting and inventory problem.
+2. **Medicines get faked or tampered with in transit.** That is a trust problem: who held this batch, and has the record been edited?
 
-# 5. Provenance ledger
-make keys                       # issue per-node ECDSA keypairs
-make sim-anchor                 # run the twin, anchor custody events
-make verify-chain               # walk every hash and signature
-make tamper-demo                # prove tamper-evidence
-```
+PharmaDT handles both in one simulated network: **12 nodes** (1 manufacturer, 2 warehouses, 3 distributors, 6 pharmacies) in Karnataka, **5 drugs** and **20 seeded batches**, simulated day by day for a year. The agents deal with the first problem and the ledger with the second.
 
-`make help` lists every target.
+## Features
+
+- **Digital twin.** SimPy discrete-event simulation over a NetworkX graph. Demand is negative binomial (a gamma-mixed Poisson, because real demand is over-dispersed), with weekly and yearly seasonality. Stock is issued first-expired-first-out, and the cold chain can have excursions. The same seed gives a byte-identical event log.
+- **Five agents** (Demand, Inventory, Expiry, Route, Anomaly). Each runs `observe → decide → act` once per simulated day, and they talk over a typed message bus. Every decision is logged with its reason, including decisions *not* to act.
+- **Provenance ledger.** Each custody event is SHA-256 hash-chained to the previous one and signed with the acting node's ECDSA P-256 key. Every 64 records are anchored under an RFC 6962 Merkle root. Postgres triggers block `UPDATE`, `DELETE` and `TRUNCATE`.
+- **Public verification API.** Anyone can verify the whole chain or a range, fetch a Merkle inclusion proof and re-check it offline, trace a batch from manufacturer to pharmacy, and check a pack's fingerprint for counterfeits. No login is needed for any of these.
+- **Tamper demo.** It edits a mid-chain record, shows verification fail at exactly that record, then restores it. It runs from the CLI (`make tamper-demo`) and from a dashboard button.
+- **Crisis scenarios.** Pandemic surge, factory shutdown, route disruption and cold-chain failure, defined in YAML (`data/scenarios/`).
+- **Federated learning.** Flower plus Opacus: a federated demand model across simulated clients, with IID, non-IID and differential-privacy arms.
+- **Dashboard.** One self-contained HTML page with no build step. It has an admin portal (overview, orders, simulation, agents, ledger, results, guide) and a customer portal (place and track orders).
+- **Deployable.** Multi-stage Docker image, a compose stack that bootstraps itself, `/health` and `/ready` probes, and GitHub Actions CI.
+
+## Tech stack
+
+| Layer | Tools |
+|---|---|
+| Simulation | SimPy 4, NetworkX 3, NumPy, pandas |
+| Agents and ML | scikit-learn (Isolation Forest), PyTorch (LSTM, autoencoder), Prophet, XGBoost, OR-Tools (CVRP routing) |
+| Federated learning | Flower 1.10, Opacus 1.5 (DP accounting) |
+| Ledger | `cryptography` (ECDSA P-256), SHA-256, RFC 6962 Merkle trees, PostgreSQL triggers |
+| Storage | PostgreSQL 15, SQLAlchemy 2, Alembic |
+| API and UI | FastAPI, OAuth2 password flow with HMAC-signed tokens, WebSocket event stream, vanilla HTML/JS dashboard |
+| Ops | Docker (multi-stage), Docker Compose, GitHub Actions, ruff, pytest |
 
 ## Architecture
 
-Six layers, following the project's High-Level Design:
+```mermaid
+flowchart LR
+    subgraph Twin["Digital twin (pharmadt/twin)"]
+        SIM["SimPy world<br/>12 nodes · 5 drugs<br/>NB demand · FEFO · cold chain"]
+    end
 
-| Layer | Concern | Package |
-|---|---|---|
-| 2 | Digital twin — SimPy discrete-event simulation over a NetworkX network | `pharmadt/twin/` |
-| 3 | Five autonomous agents — inventory, demand, expiry, routing, anomaly | `pharmadt/agents/` |
-| 4 | Trust — Cryptographic Provenance Ledger | `pharmadt/ledger/` |
-| 5 | Federated learning across simulated clients | `pharmadt/federated/` |
-| 6 | FastAPI backend and React dashboard | `pharmadt/api/`, `dashboard/` |
+    subgraph Agents["Agent layer (pharmadt/agents)"]
+        direction TB
+        DA[Demand]
+        IA[Inventory]
+        EA[Expiry]
+        RA[Route]
+        AA[Anomaly]
+    end
 
-Every component sits behind an abstract base class declared in
-`pharmadt/core/interfaces.py` (`ProvenanceLedger`, `Agent`, `DemandModel`), so
-a reader can trace a contract without reading any implementation.
+    subgraph Trust["Trust layer (pharmadt/ledger)"]
+        LED["Hash-chained ledger<br/>SHA-256 · ECDSA P-256<br/>Merkle roots every 64"]
+    end
 
-### Cryptographic Provenance Ledger
+    subgraph Store["PostgreSQL 15"]
+        DB[("nodes · drugs · batches<br/>provenance_records<br/>agent_decisions")]
+    end
 
-The trust layer is a permissioned, append-only, hash-chained ledger rather
-than a distributed blockchain. In a simulated single-consortium supply chain
-there are no mutually distrusting, independently operated validator
-organisations, so distributed Byzantine consensus is over-provisioned for the
-threat model this project addresses. The ledger provides tamper-evidence via
-SHA-256 hash chaining, non-repudiation and write-authorisation via per-node
-ECDSA (NIST P-256) signatures, and efficient inclusion proofs via Merkle-root
-anchoring. Immutability is enforced by a PostgreSQL trigger, so it holds even
-against the application layer. Because access goes exclusively through the
-`ProvenanceLedger` interface, the system stays forward-compatible with a
-Hyperledger Fabric backend without changes to the agent layer.
+    subgraph API["FastAPI (pharmadt/api)"]
+        REST["REST + WebSocket"]
+        UI["Dashboard (/)"]
+    end
 
-## Repository layout
+    FL["Federated learning<br/>Flower + Opacus"]
 
+    SIM -- "world state each day" --> Agents
+    Agents -- "orders, transfers, routes" --> SIM
+    SIM -- "custody events" --> LED
+    LED -- "append-only rows" --> DB
+    Agents -- "decision log" --> DB
+    LED -- "fingerprint checks" --> AA
+    FL -. "trained demand model (optional)" .-> DA
+    REST --> SIM
+    REST --> LED
+    UI --> REST
 ```
-pharmadt/
-├── core/        domain model, DTOs, abstract interfaces, DB session
-├── twin/        SimPy simulation, network graph, node state vectors
-├── ledger/      hash chain, ECDSA keyring, Merkle proofs, append-only schema
-├── agents/      agent base class, message bus, the five agents
-├── ml/          LSTM, Prophet, XGBoost, Isolation Forest, autoencoder
-├── federated/   Flower client/server, non-IID partitioning, differential privacy
-├── marl/        PettingZoo environment, MADDPG
-├── crisis/      scenario definitions and event injection
-└── api/         FastAPI routes and WebSocket event stream
+
+Every major component sits behind an abstract interface in `pharmadt/core/interfaces.py` (`ProvenanceLedger`, `Agent`, `DemandModel`). For example, the hash-chained ledger could be swapped for Hyperledger Fabric without the agents changing.
+
+### One simulated day
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Twin (SimPy)
+    participant O as AgentOrchestrator
+    participant D as Demand
+    participant I as Inventory
+    participant E as Expiry
+    participant R as Route
+    participant A as Anomaly
+    participant L as Ledger
+
+    T->>O: run_agents(world_state, day)
+    O->>D: observe / decide / act
+    D-->>I: forecast.data, shortage.alert
+    D-->>E: demand.hotspot
+    O->>I: observe / decide / act
+    I-->>R: replenishment.order
+    O->>E: observe / decide / act
+    E-->>R: redistribution.request (Vickrey auction winner)
+    O->>R: observe / decide / act
+    R-->>T: route.plan (advisory)
+    O->>A: observe / decide / act
+    A->>L: verify batch fingerprint
+    A-->>E: counterfeit.flag
+    T->>L: anchor custody events (dispatched / received / dispensed)
 ```
 
-## Environment notes
+Agents run in **dependency order** (Demand → Inventory → Expiry → Route → Anomaly), not registration order, because each one reads what the previous one published.
 
-Verified on Windows 11, Python 3.12.10, Docker Desktop 29.4.3.
+## The five agents
 
-The implementation guide specifies Python 3.11 out of concern that Prophet
-compiles against the installed NumPy ABI. That does not apply here: Prophet
-1.1.5 ships a prebuilt `py3-none-win_amd64` wheel with bundled cmdstan, and
-numpy 1.26.4 and torch 2.4.0 both publish cp312 wheels. Python 3.13 is not
-supported — neither Prophet nor torch 2.4 publishes wheels for it.
+```mermaid
+flowchart LR
+    D[Demand Agent] -- forecast.data --> I[Inventory Agent]
+    D -- shortage.alert --> I
+    D -- demand.hotspot --> E[Expiry Agent]
+    A[Anomaly Agent] -- counterfeit.flag --> E
+    I -- replenishment.order --> R[Route Agent]
+    E -- redistribution.request --> R
+    R -- route.plan --> T[(Digital twin)]
+    L[(Ledger)] -- ledger.event --> A
+```
 
-Two pins in `requirements.txt` deviate from the guide because the printed list
-cannot be resolved by pip on any Python version:
+The bus topics are an `enum`, not free strings. A mistyped topic would otherwise reach nobody and raise nothing. A test checks that the enum still matches these eight edges.
 
-- `cryptography` 43.0.0 → **42.0.8**, because `flwr==1.10.0` requires
-  `cryptography<43.0.0`. This also matches the guide's own software
-  requirements table, which asks for cryptography 42.x.
-- `ortools` 9.10.4067 → **9.9.3963**, because OR-Tools 9.10 requires
-  `protobuf>=5.26.1` while Flower requires `protobuf<5.0.0`. The two are
-  mutually exclusive as pinned; 9.9.3963 is the newest OR-Tools on the
-  protobuf 4.x line.
-
-`pyarrow`, `requests`, `opacus`, and `ruff` are additions — the guide uses each
-one (Parquet output, the openFDA API, the RDP accountant, `make lint`) without
-listing it.
-
-## Domain model
-
-Seven tables, defined in `pharmadt/core/models.py` and migrated by Alembic:
-`drugs`, `nodes`, `batches`, `inventory_records`, `shipments`, `demand_records`,
-`agent_decisions`. `provenance_records` is added in Stage 4, alongside the
-append-only trigger that makes it immutable — creating the table earlier would
-open a window in which the "immutable" audit log is quietly mutable.
-
-Invariants are enforced as database CHECK constraints, not only in Python:
-inventory cannot go negative, a shipment cannot arrive before it departs or be
-sent to itself, fulfilled demand cannot exceed demand raised, and a cold-chain
-drug must carry a temperature band. The twin bulk-inserts events in Stage 3 and
-will not be running ORM validators on every row, so the database has to be the
-one holding the line.
-
-`compute_batch_fingerprint` is the single definition of a batch's SHA-256
-identity, shared by batch creation and by Stage 4's counterfeit check. Fields
-are joined with an explicit separator rather than concatenated, so a forger
-cannot shift a character across a field boundary and preserve the digest.
-
-## Digital twin
-
-`make sim` runs a SimPy discrete-event simulation over the 12-node network:
-1 manufacturer, 2 warehouses, 3 distributors, 6 pharmacies, with lateral edges
-between pharmacies served by the same distributor so Stage 7 has real
-transshipment routes rather than a round trip through the distributor.
-
-Five processes drive it — consumer demand, ordering and fulfilment, transit,
-expiry, and cold chain. Demand is a gamma-mixed Poisson (i.e. negative
-binomial) with weekday and seasonal effects: real pharmaceutical demand is
-overdispersed, and a plain Poisson would tie variance to the mean and understate
-stockout risk, which is the KPI the project is judged on. Stock is consumed
-first-expired-first-out.
-
-Baseline over 365 days at seed 42, ~0.2s (≈2,200 steps/s against NFR-01's
-1,000):
-
-| KPI | Value |
-|---|---|
-| Service level | 99.72% |
-| Stockout rate (unit-weighted) | 0.28% |
-| Inventory turns | 3.74 / year |
-| Cold-chain excursions | 12 |
-| Events emitted | 14,566 |
-
-The replenishment policy is a deliberately naive fixed-threshold (s, S): its
-reorder point covers lead time and the review period and nothing else. It
-ignores demand variability entirely, which is precisely the gap Stage 6's
-safety-stock term (z·σ·√L, z = 1.65) is meant to close — padding it here would
-leave that agent nothing to win.
-
-Two constraints on the parameters are worth knowing before tuning them.
-`order_up_to_days` must stay at or below the 28-day demand window, because a
-node orders its whole horizon in one lump and its supplier estimates demand by
-averaging observed orders over that window; a longer horizon biases the
-supplier's estimate upward by the ratio, and the bias compounds at every tier.
-And a node's demand history has to be a day-indexed series with quiet days
-zero-filled — counting only the days an order happened to arrive divides by the
-wrong denominator and inflates the estimated rate the same way. Both bugs were
-present and both produced plausible-looking KPIs rather than crashes; there are
-named regression tests for each in `tests/test_twin_nodes.py`.
-
-Two runs at the same seed produce byte-identical event logs. That is load
-bearing: Stage 4 hashes this event stream into a chain, and Stage 15 compares
-ablation arms against each other.
-
-Demand means are currently analytic defaults from `config.py`. Stage 2 refits
-them per (node, drug) from Rossmann and replaces the profiles wholesale; the
-sampling model does not change, only where its parameters come from.
-
-## Datasets
-
-`make data` runs `pharmadt/ml/preprocessing.py` — one loader per dataset, tidy
-DataFrame out, Parquet into `data/processed/`. Raw downloads and processed
-outputs are both gitignored; nothing here needs a human in the loop except CMS.
-
-| Dataset | Rows | Feeds | Status |
-|---|---|---|---|
-| Rossmann store sales | 844,338 | Demand models (Stage 6) | Kaggle token + accepted competition rules |
-| Demand profiles | 30 | The twin's stochastic demand | Fitted from Rossmann |
-| openFDA recalls | 2,624 | Anomaly labels (Stage 10) | Public, but flaky — the loader retries |
-| CVRPLIB benchmarks | 4 | Routing gap vs optimum (Stage 9) | PyVRP mirror; the puc-rio paths 404 |
-| Supply-chain priors | 5 | Lead-time and defect priors | Kaggle public dataset |
-| CMS Part D | — | Validating Rossmann | **Manual** — `data.cms.gov` returns 403 to scripts |
-
-### What fitting the data actually changed
-
-The twin previously ran on three hand-picked constants. Fitting 30 real series
-showed one of them was materially wrong:
-
-| Parameter | Assumed | Fitted range | Verdict |
-|---|---|---|---|
-| `dispersion` | 0.35 | 0.14 – 0.46 | Plausible |
-| `weekend_factor` | 0.60 | 0.28 – 1.51 | Wrong *shape* — 240 of 1,115 stores are **busier** at weekends |
-| `seasonal_amplitude` | 0.25 | 0.008 – 0.116 | Overstated ~6× on average |
-
-That is the concrete argument for Stage 2 existing. A wrong-but-stable constant
-produces a perfectly plausible KPI, so no amount of staring at the simulation
-would have surfaced it.
-
-`make sim` now reports which source it used (`rossmann-fitted` or
-`analytic-defaults`) and falls back cleanly, so the twin still runs on a clean
-checkout with no datasets downloaded.
-
-### Validity threat, stated plainly
-
-Rossmann is **retail drugstore takings in euros**, not units of a drug
-dispensed. The pipeline therefore takes only the *shape* of each series —
-variability, weekday effect, seasonality — and rescales the level to
-`base_daily_demand`. The magnitude does not transfer and is not claimed to.
-
-### CMS validation — what it does and does not close
-
-`data.cms.gov` returns HTTP 403 to scripted clients and geo-restricts some
-traffic, so the same CMS release is retrieved from a Kaggle mirror. The report
-cites CMS as the source and the mirror as the retrieval route.
-
-Four of the five synthetic drugs appear in real Part D dispensing:
-
-| Drug | CMS generic | 2019 claims | Relative volume |
-|---|---|---|---|
-| DRUG-003 | Metformin | 33,657,154 | 1.75 |
-| DRUG-002 | Insulin Glargine | 26,568,607 | 1.38 |
-| DRUG-001 | Amoxicillin | 13,168,613 | 0.69 |
-| DRUG-005 | Morphine Sulfate | 3,463,323 | 0.18 |
-| DRUG-004 | Influenza Vaccine | — | — |
-
-**Closed:** the five drugs are real products with known dispensing volumes, not
-invented placeholders. DRUG-004 returning nothing is a fact about the programme,
-not a missing match — **vaccines are a Part B benefit, not Part D.**
-
-**Still open:** real demand spans roughly **tenfold** across these drugs; the
-twin spans about twofold. Rescaling the twin's demand mix by these weights was
-tried and then reverted. It is a substantive model change rather than a
-validation — it moves every KPI and would require re-tuning the inventory policy
-around a tenfold spread, which this project has not done. The weights are
-reported in `cms_drug_weights.parquet` and carried as a `cms_weight` column on
-the demand profiles, but they are never multiplied into the demand level.
-Recording the gap is honest; quietly rescaling into an untuned regime would not
-be.
-
-`notebooks/01_eda_datasets.ipynb` documents seasonality, weekday effects, and
-missingness, and is committed with its figures so it can be read without running
-anything.
-
-## Agent framework
-
-`pharmadt/agents/base.py` and `bus.py` are the skeleton the five agents plug
-into. Each runs one `observe → decide → act` cycle per simulated day, driven by
-`AgentOrchestrator.run_agents(world_state, sim_day)`.
-
-**Bus topics are the labelled edges of the architecture diagram**, declared as an
-enum rather than bare strings. A mistyped topic is otherwise the worst kind of
-bug: `publish("replenishment.oder", ...)` reaches nobody, raises nothing, and
-surfaces only as an agent that mysteriously never acts. A test asserts the enum
-still matches the eight edges in the diagram.
-
-| Topic | Publisher | Subscriber |
+| Agent | What it decides | How |
 |---|---|---|
-| `forecast.data` | Demand | Inventory |
-| `shortage.alert` | Demand | Inventory |
-| `demand.hotspot` | Demand | Expiry |
-| `counterfeit.flag` | Anomaly | Expiry, Dashboard |
-| `replenishment.order` | Inventory | Route |
-| `redistribution.request` | Expiry | Route |
-| `route.plan` | Route | Digital twin |
-| `ledger.event` | Ledger | Anomaly |
+| **Demand** | 14-day demand forecast per (pharmacy, drug); shortage and hotspot alerts | A moving average in the simulation (MASE 0.60 on the shared test set). An LSTM or Prophet model can be plugged in through `DemandModel`. It forecasts **only consumer-facing nodes**, because forecasting upstream order bursts caused a bullwhip effect (+68% inventory). |
+| **Inventory** | When and how much each node reorders | Reorder point = expected demand over the **echelon** lead time + `z·σ·√L` safety stock. `z = 0.84` was measured to beat the textbook 1.65 on every metric over 5 seeds. The first version, which used only the last hop's lead time, was 363% *worse* than the naive baseline. |
+| **Expiry** | Moves near-expiry stock to nodes that will sell it in time | A **second-price (Vickrey) auction** over surplus stock, where a bid is the sellable units times unit value minus transport cost, and the reserve is the disposal cost. Second-price makes truthful bidding the dominant strategy. The look-ahead horizon is 120 days. |
+| **Route** | Delivery routes for the day's shipments | OR-Tools CVRP. Its plan is **advisory**: shipment timing comes from network transit times. On the CVRPLIB benchmark it is 2.25% from published optima (3 of 4 instances solved in 30 s). |
+| **Anomaly** | Flags suspicious shipments and counterfeits | An Isolation Forest and an autoencoder over 12 shipment features, plus the ledger's fingerprint check. The ML models caught **0 of 15** counterfeits, because a fake batch moves normally. Only the ledger catches those. |
 
-Three decisions worth defending:
+Design rule: subclasses **cannot override `act()`**. `BaseAgent.__init_subclass__` raises if they try, because `act()` writes the audit log. Agents customise `apply()` instead.
 
-- **Subclasses are structurally forbidden from overriding `act()`.** `__init_subclass__`
-  raises if they try. `act()` carries the NFR-08 audit logging, and an override
-  would bypass it silently — the audit trail would hold for four agents and
-  quietly not for the fifth. Agents customise `apply()` instead.
-- **Decisions are buffered, not written per action.** NFR-01 wants 1000 steps
-  per second and a round trip per decision would put the ceiling far below that,
-  so they bulk-insert after the run, exactly as the event log and ledger do.
-  Choosing *not* to act is recorded too — "why did the agent not reorder here?"
-  is an audit question in its own right.
-- **Agents run in dependency order** (Demand → Inventory → Expiry → Route →
-  Anomaly), not registration order, since each consumes what the previous
-  publishes. Registration order would make results depend on import order.
+## The provenance ledger
 
-Attaching an agent costs little: a 365-day run with one attached holds ~1,800
-steps/s and stays byte-identical across runs. With no orchestrator set, the twin
-runs its Stage 3 baseline untouched — which is exactly the control arm Stage 6
-is measured against.
+### What a record is
 
-## Inventory Agent (Stage 6)
+```mermaid
+flowchart LR
+    G["GENESIS<br/>prev = 000…0"] --> R1
+    subgraph R1["record n"]
+      direction TB
+      F1["fields: batch_id, event_type,<br/>from/to node, payload, sim_day, signer"]
+      H1["record_hash = SHA256(canonical(fields) ‖ prev_hash)"]
+      S1["signature = ECDSA_P256(signer_key, record_hash)"]
+    end
+    R1 -- "prev_hash" --> R2
+    subgraph R2["record n+1"]
+      direction TB
+      F2["fields …"]
+      H2["record_hash = SHA256(… ‖ hash(n))"]
+      S2["signature …"]
+    end
+    R2 --> MORE["…"]
+    MORE --> M["every 64th record also stores<br/>the block's Merkle root (RFC 6962)"]
+```
 
-`make ablation` runs the twin under both policies on identical seeds:
+- **Hash chain (tamper evidence).** Each hash covers the record's content *and* its predecessor's hash. Editing one record changes its hash, which breaks the link from every record after it.
+- **Signatures (non-repudiation and write permission).** Each node has its own P-256 keypair. Public keys are stored in the `nodes` table (the registry), and a node without a registered key cannot write.
+- **Merkle roots (cheap proofs).** You can prove that one record is in a 64-record block with about 6 sibling hashes instead of all 64. The tree follows RFC 6962 (Certificate Transparency), not Bitcoin's design, because Bitcoin's rule of duplicating the last odd leaf allows root collisions (CVE-2012-2459).
+- **Triggers (prevention).** `no_update`, `no_delete` and `no_truncate` reject mutation inside Postgres, so the protection holds even against buggy application code. `TRUNCATE` needs its own statement-level trigger because row-level `DELETE` triggers do not fire for it.
+- **Batch fingerprint (anti-counterfeit).** A batch's fingerprint is SHA-256 over its identity (id, drug, manufacturer, dates, quantity), registered at manufacture. A pack presenting a different fingerprint, or an unknown batch id, is a suspected counterfeit.
 
-| Policy | Stockout rate | Units short | Wastage | Avg inventory |
-|---|---|---|---|---|
-| Fixed-threshold (s, S) baseline | 0.00252 | 1,042 | 0 | 117,724 |
-| Inventory Agent | **0.00003** | 12 | 5 | 140,517 (+19%) |
+**Why not a blockchain?** One consortium runs every node, so there are no mutually distrusting validators. Distributed consensus would add cost without protecting against anything in this threat model. Tamper *evidence* is what matters, and a signed hash chain provides it.
 
-**98.8% stockout reduction**, at a 19% inventory cost that the report states
-rather than hides.
+### How verification catches tampering
 
-### The bug worth reading about
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Attacker as Insider with DB access
+    participant PG as Postgres
+    participant V as verify_chain()
+    actor Auditor
 
-The first version of this agent was **363% worse than the naive baseline**. It
-used the *last hop's* transit time as the lead time, which for a 1-day leg gave
-a reorder point of ~56 units against the baseline's 120 — so it reordered
-*later* than the policy it was meant to beat.
+    Attacker->>PG: UPDATE provenance_records SET payload=…
+    PG-->>Attacker: ERROR: append-only (trigger)
+    Attacker->>PG: ALTER TABLE … DISABLE TRIGGER no_update
+    Attacker->>PG: UPDATE … quantity = 999999 (seq 6808)
+    Auditor->>V: GET /ledger/verify
+    loop every record in seq order
+        V->>V: prev_hash == previous record_hash?
+        V->>V: SHA256(fields ‖ prev_hash) == record_hash?
+        V->>V: ECDSA verify(signer public key)?
+    end
+    V-->>Auditor: valid=false, broken_at_seq=6808,<br/>"record_hash does not match its contents; the record was edited"
+```
 
-The fix is conceptual, not a tuned constant. In a multi-tier chain an upstream
-tier only reorders when its own position dips, so a pharmacy's stock is exposed
-for the **cumulative echelon lead time** (3 transit days through
-MFG → WH → DC → PH), not for its final leg. Adding the 1-day review interval
-gives a risk period of 4 — which is exactly where an independent sweep of the
-risk period first reaches zero stockouts. The theory and the measurement agree.
+The two controls are independent. The triggers *prevent* edits, and the hash chain *detects* them. An attacker who disables the triggers still cannot get past verification without re-signing every later record with every node's private key.
 
-    ROP         = mu * risk + z * sigma * sqrt(risk)
-    order-up-to = mu * (risk + coverage) + z * sigma * sqrt(risk)
-    risk        = echelon lead time + review period
+**Fixed in this pass (good to talk about):** a full verification used to check the genesis link only when the first record had `seq == 1`. Postgres sequences have gaps (every rolled-back insert uses up a value), so on a real database the chain started at seq 1734, and **deleting the head of the ledger still verified as VALID**. A full walk now always requires the genesis link, and a ranged walk links to the record before the range. Regression tests cover both cases.
 
-### A measured deviation from the guide
-
-The guide prescribes `z = 1.65` (textbook 95% service level). Over five seeds,
-**`z = 0.84` dominates it on every metric simultaneously**:
-
-| z | Stockout | Units short | Wastage | Avg inventory |
-|---|---|---|---|---|
-| baseline | 0.00256 | 1,059 | 6 | 116,698 |
-| **0.84** | 0.00002 | 10 | 101 | 139,156 |
-| 1.65 | 0.00004 | 18 | 878 | 157,414 |
-
-Once the risk period is specified correctly the order-up-to level already
-carries most of the buffer, so extra safety stock mostly sits until it expires.
-`make frontier` traces the whole curve — and being *tunable* is the real
-contribution here, since a fixed threshold offers no dial at all.
-
-## Demand Agent (Stage 7)
-
-`python -m pharmadt.ml.train_demand` trains and scores the forecasters.
-**Beating seasonal-naive is the bar**; MASE is scaled so seasonal-naive reads
-exactly 1.000.
-
-| Model | sMAPE | MASE | Beats the bar |
-|---|---|---|---|
-| naive | 26.43 | 0.877 | — |
-| seasonal-naive | 30.06 | 1.000 | — |
-| moving average | 21.43 | 0.694 | yes |
-| **LSTM** | **13.19** | **0.416** | **yes** |
-| Prophet | 18.48 | 0.687 | yes |
-| Ensemble | 16.23 | 0.614 | yes |
-
-MAPE is reported but is **undefined at zero demand**, so it is computed over
-non-zero actuals only and the excluded percentage is printed alongside. sMAPE
-and MASE are defined everywhere and are what the conclusions rest on.
-
-### The bullwhip bug
-
-Adding the Demand Agent initially made things *worse*: **+68% inventory** and
-700× the wastage. Measured cause — the forecast/history ratio was 1.00 at
-retail nodes but **2.26 (peaking at 4.00) upstream**.
-
-Upstream "demand" is not consumer demand. It is the order flow the Inventory
-Agent itself generates, which arrives in lumpy bursts; a moving average lands on
-a recent burst, doubles the estimate, and that feeds back into the policy that
-produced it. Classic bullwhip amplification, built by accident. Scoping the
-forecaster to consumer-facing nodes removes it.
-
-| Variant | Stockout | Units short | Avg inventory |
-|---|---|---|---|
-| baseline (s, S) | 0.00252 | 1,042 | 117,724 |
-| inventory only | 0.00003 | 12 | 140,517 |
-| **+ demand** | **0.00001** | **2** | **136,892** |
-
-Better service *and* less inventory than inventory-alone — the forecast lets the
-reorder point hold a thinner buffer.
-
-## Expiry Agent (Stage 8)
-
-FEFO issuing (already the twin's policy) plus redistribution of near-expiry
-stock by **sealed-bid second-price (Vickrey) auction**. Vickrey is named
-deliberately: truthful bidding is dominant, because the price a winner pays is
-set by the runner-up's bid rather than its own. Under a first-price auction
-every node shades its bid and the allocation stops tracking who can actually
-use the stock — the only thing redistribution is trying to discover.
-
-Over eight seeds, 365 days:
-
-| | Wastage | Stockout | Avg inventory |
-|---|---|---|---|
-| without Expiry Agent | 4,123 | 0.00008 | 139,169 |
-| **with Expiry Agent** | **462** | 0.00032 | 138,655 |
-
-**88.8% wastage reduction**, inventory unchanged, service still 99.97%. Seven of
-eight seeds improved; the eighth (which wasted nothing to begin with) got worse,
-and that is reported rather than dropped.
-
-### Three measured corrections
-
-The first version reduced wastage by **4%**, not 88%. Each fix came from a
-measurement, not a guess:
-
-1. **Buyers must be downstream, not only lateral.** All wastage sat at
-   `NODE-PH-05`, `NODE-WH-02` and `NODE-DC-03` — none of which have same-tier
-   peers. Upstream stock had no route out and simply expired where it sat.
-   Pushing one tier down, toward consumption, is what a real distributor does.
-2. **Act earlier than you alert.** FR-04's 30 days is a *detection* threshold.
-   At 30 days the receiving node usually cannot sell the stock either, so the
-   transfer relocates the waste. Sweeping the horizon: 30d → 3,728 units,
-   120d → 625. Detection and action are different questions.
-3. **Buyers must net off stock they already hold.** Otherwise every node claims
-   it can absorb the whole lot, stock lands where it will not sell, and
-   redistribution manufactures the waste it exists to prevent.
-
-A genuine topology finding fell out of this: a distributor branch with a single
-customer (`NODE-DC-03 → NODE-PH-05`) is a **redistribution dead end**. Stock
-there has nowhere lateral to go. That is a network-design conclusion, not a
-code defect.
-
-## Provenance ledger
-
-A 365-day run anchors **13,614 custody events**, verified end to end in ~1.1s.
-Each record binds its content and its predecessor's hash into a SHA-256 digest,
-signed with the acting node's P-256 key. `make tamper-demo` walks the whole
-argument: the triggers refuse mutation, the chain verifies, a batch's trace
-reads manufacturer → warehouse → distributor → pharmacy, an inclusion proof
-checks against its Merkle root, an edited record is caught **and named**, and a
-forged fingerprint is rejected. It restores what it changes, so it is repeatable.
-
-**Immutability is enforced by the database, not by convention.** Three triggers
-guard the table. The third one matters more than it looks: row-level `DELETE`
-triggers do not fire for `TRUNCATE`, so without a statement-level guard the
-entire ledger could be erased in one statement while the other two sat and
-watched.
-
-The two controls are deliberately independent. The triggers *prevent* tampering;
-the hash chain *detects* it. An attacker who can `ALTER TABLE ... DISABLE
-TRIGGER` defeats the first and still cannot defeat the second — that is exactly
-what the demo shows.
-
-Two design choices worth defending:
-
-- **Merkle anchoring follows RFC 6962 (Certificate Transparency), not Bitcoin.**
-  Bitcoin duplicates the final leaf when a level has an odd node count, which
-  lets distinct leaf sets produce the same root (CVE-2012-2459). RFC 6962 splits
-  at the largest power of two and domain-separates leaves from internal nodes.
-  A test asserts the collision case is not collidable.
-- **`recorded_at` is outside the hash.** It is database-assigned, and a
-  `TIMESTAMPTZ` is not guaranteed to render back to the string it went in as —
-  which would fail verification on records nobody touched. Intermittent
-  tamper alarms are worse than none, because they train you to ignore them. The
-  triggers already block any `UPDATE` to it.
-
-The chain is reproducible even though signatures are not: rebuilding from a
-dropped volume with freshly issued keys yields the same tip hash, because the
-record hash covers content while ECDSA draws a random nonce per signature.
-
-| Requirement | Fabric mechanism | Delivered here |
-|---|---|---|
-| FR-07 immutable handoff record | Block + world state | Hash-chained append-only row |
-| NFR-04 signed transactions | MSP + X.509 CA | ECDSA P-256 per-node keypair |
-| NFR-04 only authorised peers write | Channel policy | Public-key allow-list in `nodes` |
-| NFR-08 immutable audit trail | Ledger history | `verify_chain()` + DB triggers |
-| Anti-counterfeit | Chaincode hash check | SHA-256 batch fingerprint |
-
-## Federated learning (Stage 11)
-
-`python -m pharmadt.federated.experiment` — 5 clients, 30 rounds, every variant
-scored on the **same held-out test set** no client trains on.
-
-| Variant | sMAPE | MASE | ε |
-|---|---|---|---|
-| centralised | 15.46 | 0.501 | ∞ |
-| federated IID | 16.90 | 0.545 | ∞ |
-| federated non-IID (Dirichlet α=0.5) | 17.31 | 0.560 | ∞ |
-| FedProx non-IID (μ=0.01) | 17.33 | 0.561 | ∞ |
-| federated + DP | 172–193 | 12.5–103 | 1–10 |
-
-**Federation costs 12% sMAPE against pooling the data** — the price of never
-moving it. Heterogeneity costs only a further 2.5%, so `Dirichlet(0.5)` skew is
-mild at this client count.
-
-**FedProx gives no benefit here** (17.33 vs 17.31), and that is reported rather
-than dropped. The guide offers it as a fallback for when non-IID divergence hurts
-badly; at a 2.5% heterogeneity cost there is nothing for its proximal term to
-fix. A fallback that was not needed is a finding about the split, not a failure.
-
-### Differential privacy is brutal at this scale
-
-DP destroys utility at every ε tested — sMAPE 17 → 172 even at ε=10. That is a
-real result, not a bug, and the cause is structural: with **5 clients all
-participating every round**, `sample_rate = 1.0`, so there is **no privacy
-amplification by subsampling**. Noise calibrated for that regime swamps a
-52k-parameter model. A deployment with hundreds of pharmacies and partial
-participation per round would sit in a very different place on this curve.
-
-Two corrections were needed before the numbers meant anything: noise is
-calibrated to the *sum* of clipped updates, so averaging must divide it by the
-client count (an earlier version applied N× too much), and the clip norm is set
-adaptively from the median observed update norm (0.62 in practice) rather than
-guessed — a blind threshold either never binds or flattens every client.
-
-**NFR-03 is checked structurally.** `ClientUpdate` is a closed dataclass whose
-only fields are weight arrays, a sample count and scalar metrics; a test
-inspects every array crossing the boundary and confirms none matches the
-training data.
-
-## Crisis scenarios (Stage 13)
-
-`python -m pharmadt.crisis.experiment` runs four YAML-defined disruptions
-(FR-09) twice each on the same seed — once on the fixed-threshold baseline,
-once with the agent stack. This is what makes "resilient" in the title a
-measurement.
-
-| Scenario | Peak stockout | Unmet units | Recovery |
-|---|---|---|---|
-| | base → agents | base → agents | base → agents |
-| cold-chain failure | 0.045 → **0.000** | 383 → **0** | 3d → 0d |
-| factory shutdown | 0.032 → **0.000** | 737 → **0** | 48d → **0d** |
-| pandemic surge | 0.910 → **0.543** | 120,285 → **46,415** | 60d → 60d |
-| route disruption | 0.040 → **0.000** | 446 → **0** | 0d → 0d |
-
-**Total unmet demand across all four: 121,851 → 46,415 (61.9% reduction).**
-
-The agents absorb three of the four disruptions completely. **The pandemic surge
-they do not** — peak stockout stays at 54%, because no inventory policy can
-absorb 10× demand for 60 days when the manufacturer's output is finite. That
-limit is worth stating plainly: the agents manage scarcity, they do not create
-supply.
-
-Recovery curves are written to `experiments/recovery_curves.png`.
-
-Every effect is **reversible**, which is what makes recovery measurable at all —
-a disruption that never lifted would only ever report "never recovered", and two
-scenarios could not share a run without corrupting each other's state. Each
-scenario holds its own undo record, so overlapping windows revert correctly in
-any order.
-
-Recovery requires the stockout rate to fall back **and stay down** for 14 days.
-Taking the first crossing would report a single quiet day in the middle of a
-shortage as a recovery.
-
-## API and dashboard (Stage 14)
+Try it:
 
 ```bash
-make api            # http://localhost:8000
+make tamper-demo                                   # CLI walk-through
+curl localhost:8000/ledger/verify                  # whole chain
+curl "localhost:8000/ledger/verify?start=100&end=500"
+curl localhost:8000/ledger/proof/64                # Merkle inclusion proof
+curl -X POST localhost:8000/ledger/fingerprint \
+     -H 'content-type: application/json' \
+     -d '{"batch_id":"BATCH-0001","fingerprint":"<64 hex chars>"}'
 ```
 
-The dashboard is served from `/`, OpenAPI docs from `/docs`. It **loads in ~3 ms**
-against NFR-06's 3-second budget.
+## Getting started
 
-| Route | Purpose |
-|---|---|
-| `POST /auth/token` | OAuth2 password flow (NFR-04) |
-| `POST /simulation/run` | Start a run — **requires a token** |
-| `GET /simulation/state` | Status, current day, per-node stock health |
-| `GET /kpi` | Headline KPIs |
-| `GET /agents/decisions` | Decisions with justifications (NFR-08) |
-| `GET /ledger/verify` | Walk every hash and signature |
-| `GET /ledger/provenance/{batch_id}` | Manufacturer-to-patient trail |
-| `GET /crisis/scenarios` · `POST /crisis/inject` | What-if scenarios (FR-09) |
-| `WS /ws/events` | Live event stream |
+### Prerequisites
 
-**Reads are open; writes need a token.** An auditor should be able to verify the
-chain without credentials — a verification surface nobody can reach proves
-nothing — while nobody unauthenticated should perturb a running world.
+- Python **3.12** (3.11 also works; 3.13 does not, because Prophet and PyTorch 2.4 have no wheels for it)
+- Docker, for Postgres or the whole stack
+- `make` (optional; every target is a single command you can copy out of the `Makefile`)
 
-Six panels map one-to-one onto the HLD dashboard element: network map, agent
-decision log, crisis controls, provenance trace, chain-integrity badge, KPI
-cards. The **chain-integrity badge is the demo to lead with** — it flips red and
-names the broken seq the moment a record is tampered with.
-
-**Deviation:** the guide specifies React + Vite with react-leaflet and Recharts.
-This is a single self-contained HTML page instead. It meets the stated DoD —
-loads well inside 3 s, shows live state, and a non-technical viewer can run a
-crisis scenario unaided — with no build step, no `node_modules`, and no CDN
-dependency, which matters more for a demo that has to work on an unfamiliar
-machine. The map is plotted from real coordinates rather than tiles.
-
-## ★ Experiment matrix (Stage 15)
-
-`make evaluate` — **10 seeds × 365 days, mean ± standard deviation**. Each row
-adds one component to the row above.
-
-Reported under **two demand regimes**, because the drug mix is a modelling
-choice and the results should not depend on getting it lucky:
-
-| Metric | Uniform mix | **CMS-calibrated (10× spread)** |
-|---|---|---|
-| Stockout reduction vs no agents | 86.1% | **84.1%** |
-| Wastage reduction vs no-redistribution control | 89.3% | **63.2%** |
-| Forecast MAPE (in-simulation) | 5.80% | 5.74% |
-
-`CALIBRATE_DRUG_MIX=true` selects the second. Both **exceed** the abstract's
-30–40% wastage claim, and stockout reduction holds within two points across a
-tenfold change in demand heterogeneity — which is the sensitivity result worth
-reporting.
-
-### The control matters more than the number
-
-Wastage is measured against a **no-redistribution control** — the agent stack
-without the Expiry Agent — because that is the comparison the implementation
-guide names, and because it is the only unconfounded one.
-
-Comparing against the *no-agent* baseline is misleading and the harness now says
-so in its own output. That baseline wastes less only because it holds 149k units
-against 176k and **stocks out six times more often**. It wastes less because it
-runs out instead. Comparing wastage across two policies at different service
-levels measures the service level, not the redistribution.
-
-Both comparisons are printed; only the controlled one is claimed.
-
-
-### Abstract claims, checked against measurement
-
-- **Wastage 119 → 76 units = 35.9% reduction — meets the 30–40% claim.**
-- **Stockout 0.2572% → 0.0291% = 88.7% reduction.**
-- Forecast: the 20–25% improvement claim is evidenced by Stage 7's held-out
-  comparison (LSTM sMAPE 13.19 vs seasonal-naive 30.06, **56% better**), not by
-  the in-simulation MAPE column.
-
-### Three things the table says that a summary would hide
-
-**The Inventory Agent makes wastage worse before the Expiry Agent fixes it**
-(119 → 669 → 76). Holding more stock to eliminate stockouts means more stock
-reaches expiry. The two agents are genuinely coupled, and reading only the first
-and last rows would miss it.
-
-**The spread is large** (±296, ±902 on wastage). That is exactly why the guide
-insists on ≥10 seeds: any single run of this system could support almost any
-wastage claim.
-
-**The route and anomaly rows are identical to the expiry row** on simulation
-KPIs. That is correct, not a bug: the Route Agent's plan is advisory — shipment
-timing comes from the network's transit days — and the Anomaly Agent detects
-without altering stock flow. Their value is in the delivery-cost column and in
-the detection metrics respectively, not in stockouts.
-
-## ★ Stage 10.5 — Integration Gate
-
-`make gate` stands up the whole autonomous system and checks the guide's seven
-conditions in **one run**. Everything printed is measured by that run.
-
-| # | Condition | Result |
-|---|---|---|
-| 1 | 365 days over ≥12 nodes | 12 nodes, 13,861 events, 12.8s |
-| 2 | All five agents act every day | 365/365 days each |
-| 3 | Every handoff signed and chained | 13,123 / 13,123 anchored |
-| 4 | `verify_chain()` true; false under tampering | VALID over 26,737 → BROKEN at seq 13,614 → VALID |
-| 5 | KPIs computed | stockout 0.00036, wastage 0, forecast MAPE 4.11%, 197,517 km |
-| 6 | Every decision persisted | 4,413 rows across all five agents |
-| 7 | pytest passes, coverage ≥60% | 442 tests, 67% |
-
-Check 7 is `make cov` rather than something the gate runs on itself — a gate
-that executes its own test suite and reports its own pass is not evidence.
-
-The tamper step edits a record **mid-chain**, not at the tip. An edit to the
-last record breaks only its own hash; one in the middle must also orphan every
-record after it, which is the stronger claim.
-
-Tagged `v1.0-integrated`.
-
-## Status
-
-**All 15 stages complete except Stage 12 (MADDPG), cut by design.** 520 tests, 84% coverage (NFR-07 requires 80%),
-ruff clean.
-
-| Stage | Result |
-|---|---|
-| 0–5 | Environment, domain model, datasets, twin, ledger, agent framework |
-| 6 Inventory | 98.8% stockout reduction |
-| 7 Demand | LSTM MASE 0.416 vs seasonal-naive 1.000 |
-| 8 Expiry | 88.8% wastage reduction |
-| 9 Route | 2.25% mean gap vs CVRPLIB published optima |
-| 10 Anomaly | Recall 0.619 → 0.976 once the ledger joins the screening |
-| ★ 10.5 | **Integration gate passed** — `v1.0-integrated` |
-| 11 Federated | 12% sMAPE cost vs centralised; data never leaves a client |
-| 13 Crisis | 61.9% reduction in unmet demand across four disruptions |
-| 14 API & dashboard | 8 routes + WebSocket, OAuth2, ~3 ms load |
-| 15 Evaluation | Experiment matrix, 10 seeds, abstract claims validated |
-
-**Stage 12 (MADDPG) was cut** on the guide's own risk assessment, which states
-that the Stage 6–10 heuristics ship the project and prescribes reporting the
-omission rather than a rushed negative result.
-
-**Stage 14 is built as a single-page dashboard, not React + Vite.** It meets the
-stated DoD without a build step or CDN dependency; the deviation is described
-above. Every number in this README is reproducible from the command line
-regardless.
-
-## Reproducing everything
+### Local setup
 
 ```bash
-make db-up && make migrate && make seed && make keys && make data
-make gate          # the integration gate, 6/6
-make evaluate      # the experiment matrix, 10 seeds
-make crisis        # four disruption scenarios
-make federated     # centralised vs IID vs non-IID vs DP
-make tamper-demo   # ledger tamper-evidence
-make api           # dashboard + OpenAPI docs
-make cov           # 545 tests, 84%
+git clone https://github.com/sg2006-developer/PharmaDT.git && cd PharmaDT
+python3.12 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+make install            # dev + runtime pins, torch from the CPU index (~200 MB, not 2.5 GB)
+cp .env.example .env
+
+make db-up              # Postgres 15 in Docker, waits until healthy
+make migrate            # Alembic: schema + ledger triggers
+make seed               # 12 nodes, 5 drugs, 20 batches
+make keys               # one ECDSA keypair per node (private keys in data/keys/, gitignored)
+
+make sim-anchor         # simulate 365 days, anchor ~13.6k custody events
+make verify-chain       # walk every hash and signature
+make tamper-demo        # show tampering being caught, then restore
+make api                # dashboard on http://localhost:8000, docs on /docs
 ```
+
+Sign in to the dashboard with the demo accounts `admin` / `pharmadt` (Admin tab) or `customer` / `pharmadt` (Customer tab). These are hard-coded demo users, so replace them before any real deployment.
+
+Other useful targets: `make doctor` (checks the machine and prints a fix for each failure), `make gate` (whole-system integration gate), `make evaluate` (10-seed experiment matrix), `make crisis`, `make federated`, `make help`.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `postgresql+psycopg2://pharmadt:pharmadt@localhost:5432/pharmadt` | SQLAlchemy URL |
+| `API_SECRET_KEY` | `dev-only-not-a-production-secret` | Signs bearer tokens. **Set this in any shared deployment.** |
+| `SIM_SEED` | `42` | Seeds every random process; same seed, identical event log |
+| `SIM_DAYS` | `365` | Default simulation length |
+| `NUM_NODES` | `12` | Network size |
+| `CALIBRATE_DRUG_MIX` | `false` | Use the real CMS Part D spread (about 10× between drugs) instead of about 2× |
+| `KAGGLE_API_TOKEN` | unset | Only needed for `make data` (dataset download) |
+| `DB_PORT` / `API_PORT` | `5432` / `8000` | Compose host ports |
+| `BOOTSTRAP_LEDGER` | `true` | Compose: anchor a simulated year if the ledger is empty on start |
+
+Every tunable constant lives in `pharmadt/config.py` (pydantic-settings), so any field there can be overridden by an env var of the same name.
+
+## Run with Docker
+
+```bash
+cp .env.example .env          # optional: set API_SECRET_KEY, ports
+docker compose up -d --build --wait
+make smoke                    # /health, /ready, /ledger/verify
+open http://localhost:8000
+```
+
+```mermaid
+flowchart LR
+    U[Browser / curl] -->|":8000"| API
+    subgraph compose["docker compose"]
+        API["api (pharmadt-api)<br/>entrypoint: migrate → seed → keys →<br/>anchor if empty → uvicorn"]
+        DB[("db<br/>postgres:15-alpine")]
+        V1[("volume: pgdata")]
+        V2[("volume: keys")]
+        API -->|"healthy db"| DB
+        DB --- V1
+        API --- V2
+    end
+```
+
+- **Multi-stage image.** The builder resolves the wheels into a venv, and the runtime image copies only that venv and the source. It runs as a non-root user, has a `HEALTHCHECK` on `/health`, and uses CPU-only torch.
+- **Idempotent entrypoint.** Restarting the container never re-seeds or re-anchors.
+- **Signing keys on a named volume.** The public halves live in Postgres, so a rebuilt container must keep the same private keys. The keyring refuses a key file that does not match its registered public key, rather than writing records that could never verify.
+
+## Tests
+
+```bash
+make test-fast     # 590 tests, ~15 s (needs the database from "Local setup")
+make test          # 604 tests including full-length runs, ~20 s
+make cov           # with a coverage report
+make lint          # ruff
+```
+
+Every database test runs inside a transaction that is rolled back, so the suite can share the database the simulation uses without leaving rows behind. Ledger API tests inject a rolled-back ledger through FastAPI's dependency override, so they exercise real Postgres triggers and real signatures over HTTP. The 15 skipped tests need the external datasets (`make data`).
+
+CI (`.github/workflows/ci.yml`) runs three jobs: ruff; pytest against a Postgres service container followed by an end-to-end anchor → verify → tamper-demo; and a `docker compose up --wait` smoke test.
+
+## API reference
+
+Interactive docs are at `/docs`. Reads are open; anything that changes the world needs an admin token. The idea is that an auditor should be able to verify the chain without credentials.
+
+| Method and route | Auth | Purpose |
+|---|---|---|
+| `POST /auth/token` | — | OAuth2 password flow; returns a bearer token |
+| `GET /health` · `GET /ready` | — | Liveness (no DB) and readiness (DB plus schema) |
+| `POST /simulation/run?days=&seed=&scenario=` | admin | Start a run in the background |
+| `GET /simulation/state` · `GET /kpi` | — | Progress, per-node stock health, KPIs |
+| `GET /agents/decisions` · `GET /agents/summary` | — | Decision log with reasons; per-agent activity |
+| `GET /ledger/verify?start=&end=` | — | Verify the whole chain or a seq range; returns `broken_at_seq` and the reason |
+| `GET /ledger/proof/{seq}` | — | Merkle audit path, root, and server-side check |
+| `GET /ledger/provenance/{batch_id}` | — | Custody trail, manufacturer to pharmacy |
+| `GET /ledger/batch/{batch_id}` | — | Registered batch and its public fingerprint |
+| `POST /ledger/fingerprint` | — | Counterfeit check: `{batch_id, fingerprint}` → `authentic` |
+| `POST /ledger/tamper-demo?seq=` | admin | Edit → verify → restore, returns all three states |
+| `GET /crisis/scenarios` · `POST /crisis/inject` | — / admin | What-if scenarios |
+| `GET/POST /orders…` · `GET /catalog` | customer/admin | Customer order book and tracking |
+| `GET /results` · `GET /results/{key}` | — | Experiment results read from `experiments/` |
+| `WS /ws/events` | — | Live event stream |
+
+## Results
+
+All numbers are read from the committed files in `experiments/`. Re-run them with the command shown.
+
+| Result | Value | Source / command |
+|---|---|---|
+| Stockout rate, no agents → all agents | 0.257% → 0.036% (**−86%**) | `ablation_matrix.json`, 10 seeds · `make evaluate` |
+| Wastage, agents without → with Expiry Agent | 670 → 72 units (**−89%**) | same file |
+| Unmet demand across four crises | 121,851 → 46,415 units (**−62%**) | `crisis.json` · `make crisis` |
+| Anomaly recall, best ML model → ML + ledger | 0.619 → 0.976 (precision 0.36) | `anomaly_detection.json` · `make anomaly-eval` |
+| Routing gap to CVRPLIB optima | 2.25% mean (3 of 4 instances solved) | `cvrplib_gap.json` · `make routing-benchmark` |
+| Federated vs centralised forecast | sMAPE 16.9 (IID) vs 15.5 | `federated.json` · `make federated` |
+| Full-chain verification | 13,614 records in ~1.3 s | `make verify-chain` (measured on this pass) |
+
+Read these carefully:
+
+- The **wastage control matters**. Compared with the *no-agent* baseline, wastage looks better without agents (119 units), but that baseline stocks out about 7× more often. It wastes less because it runs out. The fair comparison is the same agents with and without the Expiry Agent.
+- The **Inventory Agent raises wastage** (119 → 670) before the Expiry Agent brings it down. The two agents are coupled.
+- **Spread is large** (wastage ±902 units across seeds), which is why there are 10 seeds.
+- **Forecasting:** on the shared 420-point protocol a plain moving average (sMAPE 16.2) beats the LSTM (18.1). The LSTM wins only on the broader 2,100-point sweep (13.19). This is why the in-simulation agent uses the moving average.
+- **Anomaly precision is low** (0.36). High recall comes with many false alarms.
+
+## Project structure
+
+```text
+PharmaDT/
+├── pharmadt/
+│   ├── twin/          # SimPy world: network, nodes, processes, state
+│   ├── agents/        # base class + bus, five agents, OR-Tools routing
+│   ├── ledger/        # hash chain, ECDSA keyring, RFC 6962 Merkle, verify + tamper demo
+│   ├── ml/            # forecasting (MA/LSTM/Prophet), anomaly models, preprocessing
+│   ├── federated/     # Flower client/server, partitioning, DP accounting
+│   ├── crisis/        # scenario loader, injector, experiment
+│   ├── api/           # FastAPI app, auth, order book, static dashboard
+│   ├── core/          # SQLAlchemy models, events, interfaces, seed
+│   ├── gate.py        # whole-system integration gate
+│   ├── evaluation.py  # 10-seed experiment matrix
+│   └── config.py      # every tunable, from env
+├── alembic/           # migrations (schema, ledger triggers)
+├── data/scenarios/    # crisis YAMLs
+├── experiments/       # committed result files the README cites
+├── tests/             # 600+ pytest tests
+├── docker/entrypoint.sh
+├── scripts/screenshots.py
+├── docs/              # INTERVIEW_NOTES, ENGINEERING_NOTES, viva script, screenshots
+├── Dockerfile · docker-compose.yml · Makefile
+└── requirements.txt · requirements-dev.txt
+```
+
+## Deployment
+
+The image is self-contained and only needs a Postgres URL.
+
+- **Render or Railway:** create a managed Postgres, deploy this repo as a Docker web service, and set `DATABASE_URL` and `API_SECRET_KEY`. The health check path is `/health`. Mount a persistent disk at `/app/data/keys`, or the signing keys are lost on redeploy.
+- **Fly.io:** `fly launch` (it detects the Dockerfile), `fly postgres create && fly postgres attach`, and a volume at `/app/data/keys`.
+- **EC2 / any VM:** `docker compose up -d --build`, behind a reverse proxy with TLS.
+
+For anything beyond a demo, move the private keys into a KMS or HSM, replace the demo users, and set a real `API_SECRET_KEY`.
+
+## Limitations
+
+- **Simulated data.** Demand shape is fitted from the Rossmann retail-sales data and validated against CMS Part D. It is not real pharmacy transactions.
+- **Tail truncation.** A hash chain alone cannot detect deleting the *newest* records. That needs the tip (`/ledger/verify` returns it) published somewhere the operator cannot rewrite, which this project does not do.
+- **Keys on disk.** Private keys are unencrypted PEM files. That is fine for a simulation, but a real system would keep them in a KMS or HSM.
+- **One operator.** The ledger runs in a single Postgres instance. It is tamper-*evident*, not Byzantine fault tolerant.
+- **Advisory routing.** The Route Agent's plan does not change shipment timing.
+- **Demo accounts are hard-coded** in `pharmadt/api/security.py`.
+- **Demo order dates follow the wall clock** while seeded batches are dated from `SIM_START_DATE` (2026-01-01). Late in the year, the shortest-lived drug therefore has no in-date seeded batch to show on dispatched demo orders.
+- **MADDPG (multi-agent RL) was cut** on purpose, as the project plan allowed for its riskiest stage.
+
+## Future work
+
+- Publish the chain tip and Merkle roots externally (a transparency log or a public timestamp) to close the tail-truncation gap.
+- KMS-backed signing and key rotation that keeps old records verifiable.
+- Feed the Route Agent's plan back into shipment timing.
+- Better anomaly precision, for example by calibrating thresholds per drug and route.
+- Learned multi-agent policies (the cut MADDPG stage) compared against the current heuristics.
