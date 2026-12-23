@@ -1,48 +1,52 @@
-# Stage 0 brings up the database only. The `api` and `dashboard` services are
-# added in Stage 14, at which point `docker compose up` must stand the whole
-# system up from a clean checkout (Stage 15 packaging requirement).
+# `docker compose up --build` stands the whole system up from a clean checkout:
+# Postgres, then the API, which migrates, seeds, issues signing keys and
+# anchors one simulated year onto the ledger before serving the dashboard.
 
 services:
   db:
-    image: postgres:15
+    image: postgres:15-alpine
     container_name: pharmadt-db
     environment:
-      POSTGRES_USER: pharmadt
-      POSTGRES_PASSWORD: pharmadt
-      POSTGRES_DB: pharmadt
+      POSTGRES_USER: ${POSTGRES_USER:-pharmadt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pharmadt}
+      POSTGRES_DB: ${POSTGRES_DB:-pharmadt}
     ports:
-      - "5432:5432"
+      # Host port is configurable so a local Postgres on 5432 does not clash.
+      - "${DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-    # Lets `make db-up` block until Postgres actually accepts connections,
-    # rather than racing the smoke test against a container that is up but
-    # not yet listening.
+    # Lets `make db-up` block until Postgres actually accepts connections.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pharmadt -d pharmadt"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pharmadt} -d ${POSTGRES_DB:-pharmadt}"]
       interval: 3s
       timeout: 5s
       retries: 20
 
   api:
     build: .
+    image: pharmadt-api:latest
     container_name: pharmadt-api
     depends_on:
       db:
         condition: service_healthy
     environment:
-      # Inside the compose network the database is reachable by service name,
-      # not on localhost — that is the one setting that differs from a local run.
-      DATABASE_URL: postgresql+psycopg2://pharmadt:pharmadt@db:5432/pharmadt
+      # Inside the compose network the database is reachable by service name.
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-pharmadt}:${POSTGRES_PASSWORD:-pharmadt}@db:5432/${POSTGRES_DB:-pharmadt}
       API_SECRET_KEY: ${API_SECRET_KEY:-dev-only-not-a-production-secret}
+      SIM_SEED: ${SIM_SEED:-42}
+      BOOTSTRAP_LEDGER: ${BOOTSTRAP_LEDGER:-true}
     ports:
-      - "8000:8000"
-    # The schema has to exist before the API serves anything, and a fresh
-    # volume has no tables. Migrating on start makes `docker compose up` work
-    # on a clean checkout, which is the Stage 15 packaging requirement.
-    command: >
-      sh -c "alembic upgrade head &&
-             python -m pharmadt.core.seed || true &&
-             uvicorn pharmadt.api.main:app --host 0.0.0.0 --port 8000"
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      # Private signing keys must outlive the container: their public halves
+      # live in Postgres, and a fresh key would no longer match them.
+      - keys:/app/data/keys
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2g
 
 volumes:
   pgdata:
+  keys:

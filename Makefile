@@ -8,7 +8,7 @@
 # nothing at all.
 .PHONY: help install db-up db-down db-logs migrate migration seed reseed \
         data eda ablation frontier routing-benchmark anomaly-eval gate federated crisis evaluate doctor demo-reset keys sim-anchor verify-chain tamper-demo \
-        test cov sim api lint fmt clean
+        test test-fast cov sim api lint fmt clean docker-build up down smoke screenshots
 
 help:
 	@echo "PharmaDT targets:"
@@ -41,16 +41,25 @@ help:
 	@echo "  routing-benchmark  CVRPLIB gap against published optima"
 	@echo ""
 	@echo "  test      Run the test suite"
+	@echo "  test-fast Run the suite without the full-length (slow) runs"
 	@echo "  cov       Run tests with a coverage report"
 	@echo "  sim       Run the digital twin simulation"
 	@echo "  api       Serve the FastAPI backend with reload"
 	@echo "  lint      Lint with ruff"
 	@echo "  fmt       Format with ruff"
 	@echo "  clean     Remove caches and build artifacts"
+	@echo ""
+	@echo "  docker-build  Build the API image"
+	@echo "  up / down     Start / stop the full stack (db + api) with compose"
+	@echo "  smoke         Hit /health, /ready and /ledger/verify on a running stack"
+	@echo "  screenshots   Regenerate docs/screenshots/ (needs playwright + a running API)"
+
+# The CPU index keeps torch at ~200 MB instead of ~2.5 GB of CUDA wheels.
+TORCH_INDEX ?= https://download.pytorch.org/whl/cpu
 
 install:
 	python -m pip install --upgrade pip
-	python -m pip install -r requirements.txt
+	python -m pip install -r requirements-dev.txt --extra-index-url $(TORCH_INDEX)
 
 db-up:
 	docker compose up -d --wait db
@@ -138,6 +147,9 @@ tamper-demo:
 test:
 	python -m pytest
 
+test-fast:
+	python -m pytest -m "not slow"
+
 cov:
 	python -m pytest --cov=pharmadt --cov-report=term-missing --cov-report=html
 
@@ -156,3 +168,22 @@ fmt:
 clean:
 	python -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').rglob('__pycache__')]"
 	python -c "import shutil; shutil.rmtree('.pytest_cache', ignore_errors=True); shutil.rmtree('htmlcov', ignore_errors=True)"
+
+API_URL ?= http://localhost:8000
+
+docker-build:
+	docker build -t pharmadt-api:latest .
+
+up:
+	docker compose up -d --build --wait
+
+down:
+	docker compose down
+
+smoke:
+	curl -fsS $(API_URL)/health && echo
+	curl -fsS $(API_URL)/ready && echo
+	curl -fsS $(API_URL)/ledger/verify && echo
+
+screenshots:
+	python scripts/screenshots.py --base $(API_URL)

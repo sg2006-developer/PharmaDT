@@ -247,6 +247,12 @@ class HashChainLedger(ProvenanceLedger):
             ).all()
             return [self._to_dict(r) for r in records]
 
+    def get_record(self, seq: int) -> dict[str, Any] | None:
+        """One record by sequence number, or ``None`` if there is none."""
+        with self._session() as session:
+            record = session.get(ProvenanceRecord, seq)
+            return self._to_dict(record) if record is not None else None
+
     def height(self) -> int:
         with self._session() as session:
             return int(session.scalar(select(func.count()).select_from(ProvenanceRecord)) or 0)
@@ -285,14 +291,27 @@ class HashChainLedger(ProvenanceLedger):
             records = session.scalars(query).all()
 
             checked = 0
-            # A partial range links to whatever its predecessor recorded, so the
-            # expected prev_hash is only known a priori for a walk from genesis.
-            expected_prev = GENESIS_PREV_HASH if not records or records[0].seq == 1 else None
+            # Where the first record of the walk must link to. A full walk must
+            # start at genesis. That used to be keyed on ``seq == 1``, but
+            # Postgres sequences have gaps (a rolled-back insert still burns a
+            # value), so a real chain can begin at any seq, and with that check
+            # deleting the head of the ledger went unnoticed. A ranged walk
+            # links to whatever record precedes the range, or to genesis if none
+            # does.
+            if start is None:
+                expected_prev = GENESIS_PREV_HASH
+            else:
+                expected_prev = session.scalar(
+                    select(ProvenanceRecord.record_hash)
+                    .where(ProvenanceRecord.seq < start)
+                    .order_by(ProvenanceRecord.seq.desc())
+                    .limit(1)
+                ) or GENESIS_PREV_HASH
 
             for record in records:
                 checked += 1
 
-                if expected_prev is not None and record.prev_hash != expected_prev:
+                if record.prev_hash != expected_prev:
                     return ChainVerificationResult(
                         valid=False,
                         records_checked=checked,

@@ -565,6 +565,35 @@
           <p class="error-text" id="tamper-err"></p>
         </div>
       </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Merkle inclusion proof</h2><p>Prove one record sits under its block's root with a handful of hashes.</p></div>
+          <span class="pill" id="proof-pill">Not checked</span></div>
+        <div class="card-body">
+          <form class="toolbar" id="proof-form">
+            <input id="proof-seq" type="number" min="1" placeholder="Record seq" aria-label="Record seq">
+            <button class="btn" type="submit">Prove</button>
+          </form>
+          <p class="muted" id="proof-detail" style="margin-top:10px">Use a seq from the provenance table below. Blocks close every 64 records.</p>
+          <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Step</th><th>Side</th><th>Sibling hash</th></tr></thead>
+            <tbody id="proof-body"><tr><td colspan="3" class="empty">No proof yet.</td></tr></tbody></table></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Counterfeit check</h2><p>Compare the fingerprint on a pack with the one registered at manufacture.</p></div>
+          <span class="pill" id="fp-pill">Not checked</span></div>
+        <div class="card-body">
+          <form class="toolbar" id="fp-form">
+            <input id="fp-batch" value="BATCH-0001" aria-label="Batch id" style="min-width:120px">
+            <input id="fp-value" placeholder="64-hex fingerprint" aria-label="Fingerprint" style="flex:1;font-family:var(--mono)">
+          </form>
+          <div class="toolbar" style="margin-top:10px">
+            <button class="btn" type="button" id="fp-genuine">Use genuine</button>
+            <button class="btn" type="button" id="fp-forge">Forge one character</button>
+            <button class="btn" type="button" id="fp-check">Check</button>
+          </div>
+          <p class="muted" id="fp-detail" style="margin-top:10px">A counterfeit batch moves like a real one; only this check catches it.</p>
+        </div>
+      </div>
       <div class="card span-all">
         <div class="card-head">
           <div><h2>Batch provenance</h2><p>Custody trail for one batch: who held it, when, and who signed.</p></div>
@@ -1320,6 +1349,45 @@ $("btn-tamper").onclick = async () => {
     verifyChain();
   } catch (e) { $("tamper-err").textContent = e.message; }
   finally { $("btn-tamper").disabled = false; $("btn-tamper").textContent = "Run demonstration"; }
+};
+
+$("proof-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const pill = $("proof-pill"), body = $("proof-body");
+  pill.className = "pill"; pill.textContent = "Checking";
+  try {
+    const r = await api("/ledger/proof/" + encodeURIComponent($("proof-seq").value.trim()));
+    pill.className = "pill " + (r.verified ? "ok" : "bad");
+    pill.textContent = r.verified ? "Included" : "Mismatch";
+    $("proof-detail").innerHTML = `Record <b>${fmt(r.seq)}</b> <span class="id">${esc(r.record_hash.slice(0, 16))}…</span> under root <span class="id">${esc(r.merkle_root.slice(0, 16))}…</span>: ${r.proof.length} sibling hashes.`;
+    body.innerHTML = r.proof.map((p, i) => `<tr><td class="num">${i + 1}</td><td>${p.side === "L" ? "Left" : "Right"}</td><td><span class="id">${esc(p.hash.slice(0, 32))}…</span></td></tr>`).join("")
+      || '<tr><td colspan="3" class="empty">Single-record block: the leaf is the root.</td></tr>';
+  } catch (err) {
+    pill.className = "pill"; pill.textContent = "Unavailable";
+    $("proof-detail").textContent = err.message;
+    body.innerHTML = '<tr><td colspan="3" class="empty">No proof.</td></tr>';
+  }
+};
+
+$("fp-genuine").onclick = async () => {
+  try {
+    const b = await api("/ledger/batch/" + encodeURIComponent($("fp-batch").value.trim()));
+    $("fp-value").value = b.fingerprint;
+    $("fp-detail").textContent = `Registered ${b.mfg_date} by ${nodeName(b.manufacturer_id)}: ${fmt(b.quantity)} units of ${b.drug_id}, expires ${b.expiry_date}.`;
+  } catch (err) { $("fp-detail").textContent = err.message; }
+};
+$("fp-forge").onclick = () => {
+  const v = $("fp-value").value;
+  if (v.length === 64) $("fp-value").value = (v[0] === "0" ? "1" : "0") + v.slice(1);
+};
+$("fp-check").onclick = async () => {
+  const pill = $("fp-pill");
+  try {
+    const r = await api("/ledger/fingerprint", { method: "POST", json: { batch_id: $("fp-batch").value.trim(), fingerprint: $("fp-value").value.trim() } });
+    pill.className = "pill " + (r.authentic ? "ok" : "bad");
+    pill.textContent = r.authentic ? "Authentic" : "Counterfeit";
+    $("fp-detail").textContent = r.authentic ? "Fingerprint matches the registered batch." : "Does not match any registered batch: suspected counterfeit.";
+  } catch (err) { pill.className = "pill"; pill.textContent = "Invalid"; $("fp-detail").textContent = err.message; }
 };
 
 $("trace-form").onsubmit = async (e) => {

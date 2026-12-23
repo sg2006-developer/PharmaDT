@@ -27,12 +27,33 @@ def _blocked(session: Session, statement: str) -> str:
 # ── Triggers ──────────────────────────────────────────────────────────
 
 
+def _insert_one(session: Session) -> None:
+    """Row-level triggers only fire when a row matches.
+
+    On a fresh database the ledger is empty, so an UPDATE or DELETE touches
+    nothing and the trigger never runs. One throwaway row (rolled back with the
+    test transaction) makes the tests independent of whether `make sim-anchor`
+    has been run.
+    """
+    session.execute(
+        text(
+            "INSERT INTO provenance_records "
+            "(batch_id, event_type, payload, sim_day, prev_hash, record_hash,"
+            " signer_node, signature) "
+            "VALUES ('B-TEST', 'BATCH_CREATED', '{}'::jsonb, 1, :z, :h, 'N', 'sig')"
+        ),
+        {"z": "0" * 64, "h": "e" * 64},
+    )
+
+
 def test_update_is_blocked(db_session: Session) -> None:
+    _insert_one(db_session)
     message = _blocked(db_session, "UPDATE provenance_records SET sim_day = 0")
     assert "append-only" in message
 
 
 def test_delete_is_blocked(db_session: Session) -> None:
+    _insert_one(db_session)
     message = _blocked(db_session, "DELETE FROM provenance_records")
     assert "append-only" in message
 

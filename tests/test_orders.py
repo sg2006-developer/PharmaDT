@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -189,7 +191,12 @@ def test_the_catalog_lists_delivery_points_with_cold_storage(client) -> None:
 def test_the_smooth_fortnight_is_entirely_on_time() -> None:
     from pharmadt.api import demo_orders
 
-    book_ = [order_book._decorate(o) for o in demo_orders.smooth()]
+    # A fixed clock inside the seeded year. The seeded batches are dated from
+    # SIM_START_DATE, so against the wall clock the shortest-lived drug runs out
+    # of in-date batches by December 2026 and the assertion below became a
+    # time bomb.
+    now = datetime(2026, 6, 1, 12, tzinfo=UTC)
+    book_ = [order_book._decorate(o) for o in demo_orders.smooth(now=now)]
     assert len(book_) >= 30
     assert not any(o["issue"] for o in book_)
     assert not any(o["late_days"] for o in book_)
