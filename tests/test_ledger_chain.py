@@ -359,3 +359,49 @@ def test_a_block_that_has_not_closed_yet_has_no_root(empty_ledger, db_session) -
 def test_a_proof_for_a_nonexistent_record_is_an_error(empty_ledger) -> None:
     with pytest.raises(LedgerError, match="no record"):
         empty_ledger.inclusion_proof(999_999_999)
+
+
+# ── Head truncation (sequence gaps) ───────────────────────────────────
+
+
+def test_deleting_the_first_record_is_caught_even_when_seq_is_not_one(
+    empty_ledger, db_session
+) -> None:
+    """Sequences have gaps, so a real chain rarely starts at seq 1.
+
+    Verification used to check the genesis link only when the first record had
+    seq == 1. Under ``empty_ledger`` the sequence never rewinds, so this chain
+    starts well past 1, which is exactly the situation in which removing the
+    head of the ledger used to verify as valid.
+    """
+    for day in range(4):
+        append(empty_ledger, day=day)
+    first = records(db_session)[0].seq
+    assert first > 1
+
+    db_session.execute(text("ALTER TABLE provenance_records DISABLE TRIGGER no_delete"))
+    db_session.execute(text("DELETE FROM provenance_records WHERE seq = :s"), {"s": first})
+    db_session.execute(text("ALTER TABLE provenance_records ENABLE TRIGGER no_delete"))
+
+    result = empty_ledger.verify_chain_detailed()
+    assert result.valid is False
+    assert result.broken_at_seq == records(db_session)[0].seq
+    assert "inserted or removed" in result.reason
+
+
+def test_a_ranged_walk_links_to_the_record_before_the_range(empty_ledger, db_session) -> None:
+    for day in range(5):
+        append(empty_ledger, day=day)
+    seqs = [r.seq for r in records(db_session)]
+
+    assert empty_ledger.verify_chain_detailed(seqs[2], seqs[4]).valid is True
+
+    # Remove the record just before the range: the range's first record no
+    # longer links to its predecessor.
+    db_session.execute(text("ALTER TABLE provenance_records DISABLE TRIGGER no_delete"))
+    db_session.execute(text("DELETE FROM provenance_records WHERE seq = :s"), {"s": seqs[1]})
+    db_session.execute(text("ALTER TABLE provenance_records ENABLE TRIGGER no_delete"))
+
+    result = empty_ledger.verify_chain_detailed(seqs[2], seqs[4])
+    assert result.valid is False
+    assert result.broken_at_seq == seqs[2]
