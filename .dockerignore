@@ -15,7 +15,12 @@ data/processed/
 data/keys/
 
 notebooks/
-experiments/
+experiments/*.log
+docs/
+scripts/
+tests/
+.github/
+*.pdf
 dashboard/node_modules/
 dashboard/dist/
 
